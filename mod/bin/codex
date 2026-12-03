@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Runs the Codex CLI and prints one usage line from the session log the run wrote.
+# We call the CLI, not the plugin's companion, because plugin runs write no session log.
+# Usage: mod/bin/codex review|adversarial-review|task [--base B] [--cwd DIR] [--write] [--resume-last] [prompt]
+# Run with --self-check to test the usage line against a fixture log, and that each codex exec gets EOF on stdin.
+# We tell this run's session from others by its start time and by the cwd the log records.
+set -uo pipefail
+
+# run_log <sessions dir> <marker file> <cwd>: prints the log of this run, or nothing.
+# Logs written since the marker, newest first. A review writes a parent log with no token counts, so we skip logs without one.
+run_log() {
+  local f
+  for f in $(find "$1" -name '*.jsonl' -newer "$2" 2>/dev/null | xargs ls -t 2>/dev/null); do
+    [ "$(jq -r 'select(.type == "session_meta") | .payload.cwd' "$f" 2>/dev/null | head -1)" = "$3" ] || continue
+    jq -e -s 'any(.[]; .payload.type? == "token_count" and .payload.info != null)' "$f" >/dev/null 2>&1 || continue
+    echo "$f"
+    return
+  done
+}
+
+session_id() { jq -r 'select(.type == "session_meta") | .payload.id' "$1" | head -1; }
+
+# usage_line <log or empty> <cwd>
+usage_line() {
+  if [ -z "$1" ]; then
+    echo "codex usage: unknown (no session log with token counts for $2 since the run started)"
+    return
+  fi
+  jq -rs '
+    def k: if . >= 1000 then "\((. / 1000 + 0.5) | floor)K" else "\(.)" end;
+    ([.[] | select(.payload.type? == "thread_settings_applied") | .payload.thread_settings.model // empty] | last // "") as $model
+    | [.[] | select(.payload.type? == "token_count" and .payload.info != null)] | last
+    | "codex usage: \(.payload.info.total_token_usage.total_tokens | k) tokens (\(.payload.info.total_token_usage.cached_input_tokens | k) cached) · 5h \(.payload.rate_limits.primary.used_percent | round)% · week \(.payload.rate_limits.secondary.used_percent | round)%\(if $model == "" then "" else " · model \($model)" end)"' "$1"
+}
+
+if [ "${1:-}" = "--self-check" ]; then
+  d=$(mktemp -d)
+  trap 'rm -rf "$d"' EXIT
+  touch "$d/marker"
+  sleep 1
+  mkdir -p "$d/s"
+  meta() { printf '{"type":"session_meta","payload":{"cwd":"%s","id":"id-%s"}}\n' "$1" "${1#/work/}"; }
+  tc() { printf '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cached_input_tokens":%s,"total_tokens":%s}},"rate_limits":{"primary":{"used_percent":%s},"secondary":{"used_percent":0.0}}}}\n' "$1" "$2" "$3"; }
+  model() { printf '{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"%s"}}}\n' "$1"; }
+  { meta /work/a; model gpt-old; model gpt-test; tc 100 500 1.0; tc 539136 588569 2.0; } >"$d/s/a.jsonl"
+  { meta /work/b; tc 1 2 9.0; } >"$d/s/b.jsonl"
+  { meta /work/c; tc 7 3000 4.0; } >"$d/s/c.jsonl"
+  sleep 1
+  { meta /work/c; } >"$d/s/c-parent.jsonl"
+  want="codex usage: 589K tokens (539K cached) · 5h 2% · week 0% · model gpt-test"
+  got=$(usage_line "$(run_log "$d/s" "$d/marker" /work/a)" /work/a)
+  [ "$got" = "$want" ] || { echo "FAIL: got '$got'"; exit 1; }
+  want="codex usage: 3K tokens (7 cached) · 5h 4% · week 0%"
+  got=$(usage_line "$(run_log "$d/s" "$d/marker" /work/c)" /work/c)
+  [ "$got" = "$want" ] || { echo "FAIL: newer log without counts not skipped, got '$got'"; exit 1; }
+  got=$(usage_line "$(run_log "$d/s" "$d/marker" /work/none)" /work/none)
+  case "$got" in "codex usage: unknown ("*) ;; *) echo "FAIL: got '$got'"; exit 1 ;; esac
+  # A resume must target the task's own session, not a newer review log in the same cwd.
+  [ "$(session_id "$(run_log "$d/s" "$d/marker" /work/c)")" = "id-c" ] || { echo "FAIL: wrong session id"; exit 1; }
+  # Each codex exec must get EOF on stdin, not a pipe that stays open. Bash 3.2 returns 1 on timeout too, so the stub times its read with SECONDS.
+  script=$(cd "$(dirname "$0")" && pwd -P)/codex
+  mkdir -p "$d/bin" "$d/home" "$d/repo"
+  printf '%s\n' '#!/usr/bin/env bash' 'start=$SECONDS' 'read -t 2 _' '[ $((SECONDS - start)) -lt 2 ] || exit 9' 'if [ -n "${CODEX_STUB_SIGNAL:-}" ]; then kill -s "$CODEX_STUB_SIGNAL" "$PPID"; sleep 1; fi' 'exit "${CODEX_STUB_STATUS:-0}"' >"$d/bin/codex"
+  chmod +x "$d/bin/codex"
+  git -C "$d/repo" init -q
+  echo fixture-id >"$d/repo/.git/codex-task-session"
+  run_codex() {
+    local st=$1
+    shift
+    (cd "$d/repo" && sleep 5 | CODEX_STUB_STATUS=$st PATH="$d/bin:$PATH" HOME="$d/home" "$script" "$@" >/dev/null)
+  }
+  run_codex 0 review --base main || { echo "FAIL: review stdin not at EOF"; exit 1; }
+  run_codex 0 adversarial-review --base main focus || { echo "FAIL: adversarial-review stdin not at EOF"; exit 1; }
+  run_codex 0 task "hello" || { echo "FAIL: task stdin not at EOF"; exit 1; }
+  run_codex 0 task --resume-last "follow up" || { echo "FAIL: resumed task stdin not at EOF"; exit 1; }
+  run_codex 3 review --base main
+  [ $? -eq 3 ] || { echo "FAIL: exit status not passed through"; exit 1; }
+  got=$(cd "$d/repo" && CODEX_STUB_STATUS=3 PATH="$d/bin:$PATH" HOME="$d/home" "$script" review --base main)
+  [ $? -eq 3 ] || { echo "FAIL: failed run exit status not passed through"; exit 1; }
+  case "$got" in *"codex usage: unknown ("*" · exit 3") ;; *) echo "FAIL: no exit status on usage line: '$got'"; exit 1 ;; esac
+  got=$(cd "$d/repo" && PATH="$d/bin:$PATH" HOME="$d/home" "$script" task --resume-last)
+  case "$got" in *" · exit 0") ;; *) echo "FAIL: successful run has no exit status: '$got'"; exit 1 ;; esac
+  got=$(cd "$d/repo" && PATH="$d/bin:$PATH" HOME="$d/home" "$script" unknown)
+  [ $? -eq 2 ] || { echo "FAIL: unknown subcommand exit status not passed through"; exit 1; }
+  case "$got" in *" · exit 2") ;; *) echo "FAIL: early exit has no usage line: '$got'"; exit 1 ;; esac
+  for signal in INT TERM HUP; do
+    case "$signal" in INT) want_status=130 ;; TERM) want_status=143 ;; HUP) want_status=129 ;; esac
+    got=$(cd "$d/repo" && CODEX_STUB_SIGNAL="$signal" PATH="$d/bin:$PATH" HOME="$d/home" "$script" review --base main)
+    [ $? -eq "$want_status" ] || { echo "FAIL: $signal exit status not passed through"; exit 1; }
+    case "$got" in *" · exit $want_status") ;; *) echo "FAIL: $signal has no usage line: '$got'"; exit 1 ;; esac
+  done
+  echo "self-check ok"
+  exit 0
+fi
+
+cwd=$PWD marker="" sub="" resume="" idfile="" child=""
+finish_run() {
+  local status=$? log="" line
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [ -n "$marker" ]; then log=$(run_log ~/.codex/sessions "$marker" "$cwd"); fi
+  if [ "$sub" = task ] && [ -z "$resume" ] && [ -n "$log" ] && [ -n "$idfile" ]; then session_id "$log" >"$idfile"; fi
+  line=$(usage_line "$log" "$cwd" 2>/dev/null) || line=$(usage_line "" "$cwd")
+  printf '%s · exit %s\n' "$line" "$status"
+  [ -z "$marker" ] || rm -f "$marker"
+  exit "$status"
+}
+
+stop_run() {
+  trap '' INT TERM HUP
+  [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true
+  exit "$1"
+}
+
+# Waiting on a child lets the shell handle signals while Codex is running.
+run_cli() {
+  codex "$@" </dev/null &
+  child=$!
+  wait "$child"
+}
+
+trap finish_run EXIT
+trap 'stop_run 130' INT
+trap 'stop_run 143' TERM
+trap 'stop_run 129' HUP
+
+sub=${1:-}
+[ -n "$sub" ] || { echo "usage: bin/codex review|adversarial-review|task [--base B] [--cwd DIR] [--write] [--resume-last] [prompt]" >&2; exit 2; }
+shift
+cwd=$PWD base="" write="" resume="" prompt=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cwd) cwd=${2:?--cwd needs a folder}; shift ;;
+    --base) base=${2:?--base needs a ref}; shift ;;
+    --write) write=1 ;;
+    --resume-last) resume=1 ;;
+    *) prompt+=("$1") ;;
+  esac
+  shift
+done
+cwd=$(cd "$cwd" && pwd -P) || exit 2
+
+marker=$(mktemp)
+cd "$cwd" || exit 2
+idfile="$(git rev-parse --absolute-git-dir)/codex-task-session"
+case "$sub" in
+  review) run_cli exec review -c 'sandbox_mode="read-only"' --base "${base:?review needs --base}" ;;
+  adversarial-review)
+    run_cli exec --sandbox read-only "Challenge the design and assumptions of the changes against ${base:?adversarial-review needs --base} (git diff $base). Focus: ${prompt[*]}" ;;
+  task)
+    sandbox=read-only
+    [ -z "$write" ] || sandbox=workspace-write
+    # We resume the id the last task recorded, since --last would pick a newer review in the same folder.
+    if [ -n "$resume" ]; then
+      [ -s "$idfile" ] || { echo "no recorded task session in $cwd" >&2; exit 2; }
+      run_cli exec --sandbox "$sandbox" resume "$(cat "$idfile")" ${prompt[@]+"${prompt[@]}"}
+    else
+      run_cli exec --sandbox "$sandbox" ${prompt[@]+"${prompt[@]}"}
+    fi ;;
+  *) echo "unknown subcommand: $sub" >&2; exit 2 ;;
+esac
+exit $?

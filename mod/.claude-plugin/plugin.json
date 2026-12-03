@@ -1,0 +1,7 @@
+{
+  "name": "village",
+  "version": "0.1.0",
+  "description": "Shows a whole agent team in one terminal as a village",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

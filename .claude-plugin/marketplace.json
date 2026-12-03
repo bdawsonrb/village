@@ -1,0 +1,13 @@
+{
+  "name": "village",
+  "owner": {
+    "name": "bdawsonrb"
+  },
+  "plugins": [
+    {
+      "name": "village",
+      "description": "Shows your agent team as a village of little creatures in one terminal",
+      "source": "./mod"
+    }
+  ]
+}
